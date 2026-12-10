@@ -119,6 +119,7 @@ router.get("/", (req, res) => {
     SELECT c.*, u.email as transportista_email
     FROM clientes c
     LEFT JOIN usuarios u ON c.transportista_id = u.id
+    ORDER BY c.id DESC
   `, (err, results) => {
     if (err) {
       return res.status(500).json({

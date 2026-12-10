@@ -7,25 +7,43 @@ const nodemailer = require('nodemailer');
 const { ejecutarQuery } = require('../config/database');
 const { verificarToken } = require('../config/auth');
 
-// --- SMTP: configurar timeouts y logs para diagnosticar ETIMEDOUT ---
 const SMTP_HOST = process.env.SMTP_HOST;
-const SMTP_PORT = process.env.SMTP_PORT ? Number(process.env.SMTP_PORT) : undefined;
+const SMTP_PORT = Number(process.env.SMTP_PORT) || 587;
 const SMTP_USER = process.env.SMTP_USER;
+const SMTP_PASS = process.env.SMTP_PASS;
 const SMTP_SECURE = process.env.SMTP_SECURE === 'true';
 
-const transporter = nodemailer.createTransport({
-  // Sin fallback: si SMTP_HOST no existe, fallará con error claro
-  host: SMTP_HOST,
-  port: SMTP_PORT || 587,
-  secure: SMTP_SECURE,
-  auth: {
-    user: SMTP_USER,
-    pass: process.env.SMTP_PASS
-  },
-  connectionTimeout: 10000, // 10s
-  greetingTimeout: 10000, // 10s
-  socketTimeout: 10000 // 10s
-});
+const esErrorDeConexionSmtp = (error) =>
+  ['ETIMEDOUT', 'ECONNECTION', 'ECONNREFUSED', 'ESOCKET', 'EHOSTUNREACH'].includes(error?.code);
+
+async function enviarCorreoSmtp(mensaje) {
+  const puertosBrevo = SMTP_HOST === 'smtp-relay.brevo.com' ? [587, 2525, 465] : [SMTP_PORT];
+  const puertos = [...new Set([SMTP_PORT, ...puertosBrevo])];
+  let ultimoError;
+
+  for (const puerto of puertos) {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: puerto,
+      secure: puerto === 465 || (puerto === SMTP_PORT && SMTP_SECURE),
+      auth: { user: SMTP_USER, pass: SMTP_PASS },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000
+    });
+
+    try {
+      await transporter.sendMail(mensaje);
+      return;
+    } catch (error) {
+      ultimoError = error;
+      if (!esErrorDeConexionSmtp(error) || puerto === puertos[puertos.length - 1]) throw error;
+      console.warn(`Conexión SMTP falló en puerto ${puerto}; intentando alternativa.`);
+    }
+  }
+
+  throw ultimoError;
+}
 
 const generarCodigo = () => {
   const letras = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -152,9 +170,9 @@ router.post('/enviar-codigo', verificarToken, async (req, res) => {
       return res.status(400).json({ error: 'ID de cliente requerido' });
     }
 
-    if (!SMTP_HOST || !SMTP_USER || !process.env.SMTP_PASS) {
+    if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS || !process.env.SMTP_FROM) {
       return res.status(503).json({
-        error: 'SMTP no configurado. Revisa SMTP_HOST/SMTP_USER/SMTP_PASS en las variables de entorno.'
+        error: 'SMTP no configurado. Revisa SMTP_HOST, SMTP_USER, SMTP_PASS y SMTP_FROM en las variables de entorno.'
       });
     }
 
@@ -172,11 +190,11 @@ router.post('/enviar-codigo', verificarToken, async (req, res) => {
       [clienteId, codigo, expiracion, clienteData.email]
     );
 
-    await transporter.sendMail({
-      from: process.env.SMTP_FROM || SMTP_USER,
+    await enviarCorreoSmtp({
+      from: process.env.SMTP_FROM,
       to: clienteData.email,
       subject: 'Código de verificación de identidad',
-      text: `Tu código de verificación de identidad es: ${codigo}`,
+      text: `Tu código de verificación de identidad es: ${codigo}. Ingresa este código en la aplicación para completar la verificación.`,
       html: `<p>Tu código de verificación de identidad es:</p><h2>${codigo}</h2><p>Ingresa este código en la aplicación para completar la verificación.</p>`
     });
 
@@ -190,23 +208,14 @@ router.post('/enviar-codigo', verificarToken, async (req, res) => {
     console.error('Error enviando código de verificación:', error);
 
     if (error?.code === 'EAUTH') {
-      if (SMTP_HOST === 'smtp.gmail.com' && error.responseCode === 534 &&
-          /web browser|browser and then/i.test(error.response || '')) {
-        return res.status(503).json({
-          error: 'Gmail requiere que el administrador inicie sesión en la cuenta de correo desde el navegador antes de volver a enviar el código.'
-        });
-      }
       return res.status(503).json({
-        error: SMTP_HOST === 'smtp.gmail.com'
-          ? 'Gmail rechazó la autenticación SMTP. Revisa la cuenta y la contraseña de aplicación.'
-          : 'El servidor SMTP rechazó la autenticación. Revisa SMTP_USER y SMTP_PASS.'
+        error: 'Brevo rechazó la autenticación SMTP. Revisa que SMTP_USER sea el login SMTP y SMTP_PASS la clave SMTP de Brevo.'
       });
     }
 
-    // Mensaje más específico para ETIMEDOUT
-    if (error && error.code === 'ETIMEDOUT') {
-      return res.status(500).json({
-        error: 'No se pudo conectar al servidor SMTP (timeout). Verifica que SMTP_HOST/SMTP_PORT sean accesibles desde el servidor y que el puerto no esté bloqueado.'
+    if (esErrorDeConexionSmtp(error) || error?.code === 'ENOTFOUND' || error?.code === 'ECONNRESET') {
+      return res.status(503).json({
+        error: 'No se pudo conectar con Brevo por SMTP. Revisa que la red permita los puertos 587, 2525 o 465.'
       });
     }
 

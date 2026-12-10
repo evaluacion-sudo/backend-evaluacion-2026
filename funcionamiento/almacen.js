@@ -7,7 +7,7 @@ const { registrarEvento } = require('./trazabilidad');
 // GET /api/almacen - Listar todos
 router.get("/", verificarToken, async (req, res) => {
   try {
-    const resultados = await ejecutarQuery("SELECT * FROM almacen ORDER BY nombre");
+    const resultados = await ejecutarQuery("SELECT * FROM almacen ORDER BY id DESC");
     res.json(resultados);
   } catch (error) {
     console.error("Error GET almacen:", error);
@@ -114,7 +114,7 @@ router.delete("/:id", verificarToken, verificarRol('administrador'), async (req,
 // GET /api/almacen/disponibles - Solo items con stock > 0 para pedidos
 router.get("/disponibles", verificarToken, async (req, res) => {
   try {
-    const resultados = await ejecutarQuery("SELECT * FROM almacen WHERE stock_disponible > 0 ORDER BY nombre");
+    const resultados = await ejecutarQuery("SELECT * FROM almacen WHERE stock_disponible > 0 ORDER BY id DESC");
     res.json(resultados);
   } catch (error) {
     console.error("Error GET disponibles:", error);

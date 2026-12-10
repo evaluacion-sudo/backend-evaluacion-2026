@@ -2,17 +2,15 @@
 
 ## Correo de verificación
 
-En desarrollo, `node app.js` carga `.env.development.local` y completa las variables faltantes desde `.env`. Deja comentadas las variables SMTP del archivo local si quieres usar la cuenta configurada en `.env`.
+En desarrollo, `node app.js` carga `.env.development.local` y completa las variables faltantes desde `.env`. El código de verificación se envía por SMTP con Nodemailer y una clave SMTP de Brevo; no usa campañas ni la clave API v3.
 
-En AWS, define estas variables en el entorno del proceso del backend y guarda la contraseña en el gestor de secretos del servicio de despliegue. Inicia el backend con `npm start`.
+En AWS, define estas variables en el entorno del proceso del backend y guarda `SMTP_PASS` en el gestor de secretos del servicio de despliegue. `SMTP_USER` debe ser el login SMTP que muestra Brevo y `SMTP_FROM` un remitente verificado. Inicia el backend con `npm start`.
 
 ```dotenv
-SMTP_HOST=smtp.gmail.com
+SMTP_HOST=smtp-relay.brevo.com
 SMTP_PORT=587
 SMTP_SECURE=false
-SMTP_USER=cuenta@example.com
-SMTP_PASS=<secreto SMTP>
-SMTP_FROM=cuenta@example.com
+SMTP_USER=<login SMTP de Brevo>
+SMTP_PASS=<clave SMTP de Brevo>
+SMTP_FROM=cuenta-verificada@example.com
 ```
-
-Para Gmail, usa una [contraseña de aplicación de Google](https://support.google.com/mail/answer/185833). Si eliges [Amazon SES](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html), sustituye el servidor por el endpoint SMTP de la región, usa las credenciales SMTP de SES y configura un remitente verificado. El puerto 587 usa STARTTLS.
