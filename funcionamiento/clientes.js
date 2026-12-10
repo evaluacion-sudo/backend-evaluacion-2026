@@ -1,7 +1,7 @@
 // backend/funcionamiento/clientes.js
 const express = require("express");
 const router = express.Router();
-const { db, ejecutarQuery } = require("../config/database");
+const { db, ejecutarTransaccion } = require("../config/database");
 const { verificarToken, verificarRol } = require("../config/auth");
 const { registrarEvento } = require('./trazabilidad');
 
@@ -37,74 +37,77 @@ router.post('/', verificarToken, async (req, res) => {
     return res.status(400).json({ mensaje: "Dirección muy corta" });
   }
 
+  const pedidoItems = pedido_json.map(item => ({
+    id: Number(item?.id),
+    nombre: item?.nombre,
+    cantidad: Number(item?.cantidad)
+  }));
+  if (pedidoItems.some(({ id, nombre, cantidad }) =>
+    !nombre || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(cantidad) || cantidad <= 0
+  )) {
+    return res.status(400).json({ mensaje: "Cada producto debe tener una cantidad entera mayor que cero" });
+  }
+
   try {
-    // Parse y validar pedido (JSON array)
-    const pedidoItems = pedido_json.map(item => {
-      const cantidad = parseInt(item.cantidad);
-      if (!item.nombre || isNaN(cantidad) || cantidad <= 0) {
-        throw new Error(`Item inválido: ${item.nombre}`);
+    const clienteId = await ejecutarTransaccion(async consultar => {
+      const movimientosStock = [];
+      // Bloquear productos en el mismo orden cuando se crean pedidos simultáneos.
+      const itemsOrdenados = [...pedidoItems].sort((a, b) => a.id - b.id);
+      for (const item of itemsOrdenados) {
+        const [producto] = await consultar(
+          'SELECT nombre, stock_disponible, unidad_medida FROM almacen WHERE id = ? FOR UPDATE',
+          [item.id]
+        );
+        if (!producto || producto.stock_disponible < item.cantidad) {
+          const error = new Error(`Stock insuficiente para ${producto?.nombre || item.nombre}`);
+          error.status = 400;
+          throw error;
+        }
+        const stockRestante = producto.stock_disponible - item.cantidad;
+        await consultar('UPDATE almacen SET stock_disponible = ? WHERE id = ?', [stockRestante, item.id]);
+        item.nombre = producto.nombre;
+        movimientosStock.push({
+          nombre: producto.nombre,
+          cantidad: item.cantidad,
+          unidad_medida: producto.unidad_medida,
+          stock_anterior: producto.stock_disponible,
+          stock_restante: stockRestante
+        });
       }
-      return item;
+
+      const result = await consultar(
+        'INSERT INTO clientes (nombre, direccion, contacto, email, pedido, foto_id, latitud, longitud) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [nombre, direccion, contacto, email, JSON.stringify(pedidoItems), fotoId || null, latitud ?? null, longitud ?? null]
+      );
+
+      await registrarEvento({
+        tipo: 'cliente_creado',
+        descripcion: `Se registró al cliente ${nombre} y se descontaron del almacén los productos de su pedido`,
+        actor: req.usuario || null,
+        entidadTipo: 'cliente',
+        entidadId: result.insertId,
+        entidadNombre: nombre,
+        detalle: { direccion, contacto, email, pedido: movimientosStock }
+      }, consultar);
+      return result.insertId;
     });
 
-    // Validar stock disponible y restar
-    for (const item of pedidoItems) {
-      const stockCheck = await ejecutarQuery(
-        'SELECT stock_disponible FROM almacen WHERE id = ? AND stock_disponible >= ? FOR UPDATE',
-        [item.id, item.cantidad]
-      );
-      if (stockCheck.length === 0) {
-        return res.status(400).json({ mensaje: `Stock insuficiente para ${item.nombre}` });
-      }
-      // Restar stock
-      await ejecutarQuery(
-        'UPDATE almacen SET stock_disponible = stock_disponible - ? WHERE id = ?',
-        [item.cantidad, item.id]
-      );
-    }
-
-    // Insert cliente
-    const pedidoTexto = JSON.stringify(pedidoItems);
-    db.query(
-      'INSERT INTO clientes (nombre, direccion, contacto, email, pedido, foto_id, latitud, longitud) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [nombre, direccion, contacto, email, pedidoTexto, fotoId || null, latitud || null, longitud || null],
-      (err, result) => {
-        if (err) {
-          // Log detallado para diagnóstico y rollback simplificado
-          console.error('Error DB al insertar cliente:', err);
-          return res.status(500).json({ mensaje: "Error al crear cliente", detalle: err.message });
-        }
-        registrarEvento({
-          tipo: 'cliente_creado',
-          descripcion: `Se registró al cliente ${nombre} y su pedido`,
-          actor: req.usuario || null,
-          entidadTipo: 'cliente',
-          entidadId: result.insertId,
-          entidadNombre: nombre,
-          detalle: {
-            direccion,
-            contacto,
-            email,
-            pedido: pedidoItems
-          }
-        });
-        res.status(201).json({
-          id: result.insertId,
-          nombre,
-          direccion,
-          contacto,
-          email,
-          pedidoItems,
-          fotoId: fotoId || null,
-          latitud: latitud || null,
-          longitud: longitud || null,
-          mensaje: "Cliente creado correctamente con validaciones"
-        });
-      }
-    );
+    res.status(201).json({
+      id: clienteId,
+      nombre,
+      direccion,
+      contacto,
+      email,
+      pedidoItems,
+      fotoId: fotoId || null,
+      latitud: latitud ?? null,
+      longitud: longitud ?? null,
+      mensaje: "Cliente creado correctamente con validaciones"
+    });
   } catch (error) {
+    if (error.status === 400) return res.status(400).json({ mensaje: error.message });
     console.error('Error POST cliente:', error);
-    res.status(400).json({ mensaje: error.message || "Error de validación stock/pedido" });
+    res.status(500).json({ mensaje: "Error al crear cliente" });
   }
 });
 
@@ -173,7 +176,7 @@ router.put("/:id/estado", verificarToken, (req, res) => {
 // -------------------------
 // Asignar transportista a un cliente
 // -------------------------
-router.put("/:id/transportista", verificarToken, (req, res) => {
+router.put("/:id/transportista", verificarToken, async (req, res) => {
   const clienteId = req.params.id;
   const { transportista_id } = req.body;
 
@@ -181,29 +184,32 @@ router.put("/:id/transportista", verificarToken, (req, res) => {
     return res.status(400).json({ error: "transportista_id es requerido" });
   }
 
-  db.query(
-    "UPDATE clientes SET transportista_id = ? WHERE id = ?",
-    [transportista_id, clienteId],
-    (err, result) => {
-      if (err) {
-        console.error('Error al asignar transportista:', err);
-        return res.status(500).json({ error: "Error al asignar transportista" });
-      }
-      if (result.affectedRows === 0) {
-        return res.status(404).json({ error: "Cliente no encontrado" });
-      }
-      registrarEvento({
+  try {
+    const asignado = await ejecutarTransaccion(async consultar => {
+      const result = await consultar(
+        "UPDATE clientes SET transportista_id = ? WHERE id = ?",
+        [transportista_id, clienteId]
+      );
+      if (result.affectedRows === 0) return false;
+
+      const [conductor] = await consultar("SELECT nombre FROM usuarios WHERE id = ?", [transportista_id]);
+      await registrarEvento({
         tipo: 'transportista_asignado',
         descripcion: `Se asignó un transportista al cliente #${clienteId}`,
         actor: req.usuario || null,
         entidadTipo: 'cliente',
         entidadId: Number(clienteId),
         entidadNombre: `Cliente #${clienteId}`,
-        detalle: { transportista_id: Number(transportista_id) }
-      });
-      res.json({ message: "Transportista asignado correctamente" });
-    }
-  );
+        detalle: { transportista_id: Number(transportista_id), transportista: conductor?.nombre || null }
+      }, consultar);
+      return true;
+    });
+    if (!asignado) return res.status(404).json({ error: "Cliente no encontrado" });
+    res.json({ message: "Transportista asignado correctamente" });
+  } catch (error) {
+    console.error('Error al asignar transportista:', error);
+    res.status(500).json({ error: "Error al asignar transportista" });
+  }
 });
 
 // -------------------------

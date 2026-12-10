@@ -152,6 +152,12 @@ router.post('/enviar-codigo', verificarToken, async (req, res) => {
       return res.status(400).json({ error: 'ID de cliente requerido' });
     }
 
+    if (!SMTP_HOST || !SMTP_USER || !process.env.SMTP_PASS) {
+      return res.status(503).json({
+        error: 'SMTP no configurado. Revisa SMTP_HOST/SMTP_USER/SMTP_PASS en las variables de entorno.'
+      });
+    }
+
     const clienteRows = await ejecutarQuery('SELECT email, nombre FROM clientes WHERE id = ?', [clienteId]);
     const clienteData = clienteRows[0];
     if (!clienteData || !clienteData.email) {
@@ -166,18 +172,8 @@ router.post('/enviar-codigo', verificarToken, async (req, res) => {
       [clienteId, codigo, expiracion, clienteData.email]
     );
 
-    // Validar SMTP antes de intentar enviar
-    if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
-      return res.status(500).json({
-        error: 'SMTP no configurado. Revisa SMTP_HOST/SMTP_USER/SMTP_PASS en las variables de entorno.'
-      });
-    }
-
-    // Logs de diagnóstico (sin password)
-    console.log('[SMTP] Host:', process.env.SMTP_HOST, 'Port:', process.env.SMTP_PORT, 'Secure:', process.env.SMTP_SECURE);
-
     await transporter.sendMail({
-      from: process.env.SMTP_FROM || 'no-reply@tuapp.com',
+      from: process.env.SMTP_FROM || SMTP_USER,
       to: clienteData.email,
       subject: 'Código de verificación de identidad',
       text: `Tu código de verificación de identidad es: ${codigo}`,
@@ -192,6 +188,20 @@ router.post('/enviar-codigo', verificarToken, async (req, res) => {
     res.json({ success: true, message: 'Código enviado al correo del cliente' });
   } catch (error) {
     console.error('Error enviando código de verificación:', error);
+
+    if (error?.code === 'EAUTH') {
+      if (SMTP_HOST === 'smtp.gmail.com' && error.responseCode === 534 &&
+          /web browser|browser and then/i.test(error.response || '')) {
+        return res.status(503).json({
+          error: 'Gmail requiere que el administrador inicie sesión en la cuenta de correo desde el navegador antes de volver a enviar el código.'
+        });
+      }
+      return res.status(503).json({
+        error: SMTP_HOST === 'smtp.gmail.com'
+          ? 'Gmail rechazó la autenticación SMTP. Revisa la cuenta y la contraseña de aplicación.'
+          : 'El servidor SMTP rechazó la autenticación. Revisa SMTP_USER y SMTP_PASS.'
+      });
+    }
 
     // Mensaje más específico para ETIMEDOUT
     if (error && error.code === 'ETIMEDOUT') {

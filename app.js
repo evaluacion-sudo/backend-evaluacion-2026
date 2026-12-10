@@ -1,3 +1,4 @@
+if (!process.env.npm_lifecycle_event) require('dotenv').config({ path: require('path').join(__dirname, '.env.development.local') });
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');

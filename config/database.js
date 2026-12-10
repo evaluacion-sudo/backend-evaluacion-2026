@@ -15,6 +15,7 @@ const dbConfig = {
 
 // Crear conexión
 const db = mysql.createConnection(dbConfig);
+const pool = mysql.createPool(dbConfig).promise();
 
 // Conectar a la base de datos
 db.connect((err) => {
@@ -40,12 +41,21 @@ async function inicializarTablas() {
       CREATE TABLE IF NOT EXISTS usuarios (
         id INT AUTO_INCREMENT PRIMARY KEY,
         email VARCHAR(100) NOT NULL UNIQUE,
+        nombre VARCHAR(100) NOT NULL,
         password VARCHAR(100) NOT NULL,
         rol ENUM('administrador', 'transportista') NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
       )
     `);
+
+    const [columnaNombre] = await ejecutarQuery(
+      "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'usuarios' AND COLUMN_NAME = 'nombre'",
+      [dbConfig.database]
+    );
+    if (!columnaNombre) {
+      await ejecutarQuery("ALTER TABLE usuarios ADD COLUMN nombre VARCHAR(100) DEFAULT NULL");
+    }
 
     // Tabla de clientes
     await ejecutarQuery(`
@@ -292,6 +302,25 @@ function ejecutarQuery(sql, params = []) {
   });
 }
 
+async function ejecutarTransaccion(operacion) {
+  const conexion = await pool.getConnection();
+  try {
+    await conexion.beginTransaction();
+    const consultar = async (sql, params = []) => {
+      const [resultado] = await conexion.query(sql, params);
+      return resultado;
+    };
+    const resultado = await operacion(consultar);
+    await conexion.commit();
+    return resultado;
+  } catch (error) {
+    await conexion.rollback();
+    throw error;
+  } finally {
+    conexion.release();
+  }
+}
+
 // Función para crear tablas dinámicamente basadas en componentes
 async function crearTablaDesdeComponente(nombreComponente, campos) {
   try {
@@ -320,6 +349,7 @@ async function crearTablaDesdeComponente(nombreComponente, campos) {
 module.exports = {
   db,
   ejecutarQuery,
+  ejecutarTransaccion,
   crearTablaDesdeComponente,
   inicializarTablas
 };
